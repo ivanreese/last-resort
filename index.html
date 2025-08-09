@@ -1,0 +1,455 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Last Resort</title>
+<style>
+  html,body{height:100%;margin:0;overflow:hidden}
+  body{background:#fff;font:14px/1.3 system-ui}
+  canvas{width:100vw;height:100vh;display:block}
+</style>
+
+<canvas id="plot"></canvas>
+
+<script>
+(async () => {
+  const csv = await fetch("export.csv").then(r => r.text());
+
+  const lines = csv.trim().split('\n').filter(Boolean)
+  if (!lines.length) throw new Error('No CSV data provided')
+
+  const header = lines.shift().split(',').map(s => s.trim())
+  const [hCompany, hStart, hValue] = header
+
+  const rows = lines.map(l => l.split(',').map(s => s.trim()))
+  const companies = []
+  const series = new Map()
+
+  const parseTime = s => new Date(s).getTime()
+
+  rows.forEach(r => {
+    const name = r[0]
+    if (name.startsWith('Easymax') || name === 'Link Energy') return
+    const t = parseTime(r[1])
+    if (new Date(t).getFullYear() < 2015) return
+    const y = parseFloat(r[2])
+    if (!series.has(name)) {
+      series.set(name, [])
+      companies.push(name)
+    }
+    series.get(name).push([t, y])
+  })
+
+  companies.forEach(n => series.get(n).sort((a, b) => a[0] - b[0]))
+
+  // Add "RoLR" company data
+  const rolrData = [
+    ['2023-07', 27.82], ['2023-08', 32.259], ['2023-09', 27.417], ['2023-10', 19.451],
+    ['2023-11', 19.242], ['2023-12', 20.537], ['2024-01', 19.348], ['2024-02', 18.081],
+    ['2024-03', 13.125], ['2024-04', 14.706], ['2024-05', 10.934], ['2024-06', 11.66],
+    ['2024-07', 12.073], ['2024-08', 13.466], ['2024-09', 11.479], ['2024-10', 10.589],
+    ['2024-11', 10.151], ['2024-12', 11.604], ['2025-01', 12.01], ['2025-02', 12.01],
+    ['2025-03', 12.01], ['2025-04', 12.01], ['2025-05', 12.01], ['2025-06', 12.01]
+  ]
+
+  series.set('RoLR', rolrData.map(([dateStr, cents]) => {
+    const [year, month] = dateStr.split('-')
+    const timestamp = new Date(parseInt(year), parseInt(month) - 1, 1).getTime()
+    const price = cents / 100 // convert cents to dollars
+    return [timestamp, price]
+  }))
+  companies.push('RoLR')
+
+  // Filter out companies that don't have data as of 2025
+  const companiesWithRecentData = companies.filter(name => {
+    const companyData = series.get(name)
+    return companyData.some(([timestamp]) => new Date(timestamp).getFullYear() >= 2025)
+  })
+
+  // Update companies array and remove filtered series
+  companies.forEach(name => {
+    if (!companiesWithRecentData.includes(name)) {
+      series.delete(name)
+    }
+  })
+  companies.length = 0
+  companies.push(...companiesWithRecentData)
+
+  // Sort companies by their market-relative average score (best last so they render on top)
+
+  // Configure baseline for comparison (can switch between 'wholesale' and 'market')
+  const baselineMode = 'wholesale' // or 'market'
+
+  // Calculate market-relative scores for each company
+  const marketAverages = new Map() // timestamp -> average price across all companies
+  const wholesaleBaselines = new Map() // timestamp -> wholesale power price
+  const companyScores = new Map() // company name -> array of percentage scores
+
+  // First pass: calculate market average for each month
+  const allTimestamps = new Set()
+  companies.forEach(name => {
+    series.get(name).forEach(([timestamp]) => allTimestamps.add(timestamp))
+  })
+
+  Array.from(allTimestamps).forEach(timestamp => {
+    const pricesThisMonth = []
+    companies.forEach(name => {
+      if (name === 'RoLR' || name === 'Wholesale Power') return // exclude RoLR and Wholesale Power from market average calculation
+      const dataPoint = series.get(name).find(([t]) => t === timestamp)
+      if (dataPoint) {
+        pricesThisMonth.push(dataPoint[1])
+      }
+    })
+
+    if (pricesThisMonth.length > 0) {
+      const avgPrice = pricesThisMonth.reduce((sum, price) => sum + price, 0) / pricesThisMonth.length
+      marketAverages.set(timestamp, avgPrice)
+    }
+  })
+
+  // Calculate wholesale baseline for each month
+  Array.from(allTimestamps).forEach(timestamp => {
+    const wholesaleData = series.get('Wholesale Power')
+    if (wholesaleData) {
+      const wholesalePoint = wholesaleData.find(([t]) => t === timestamp)
+      if (wholesalePoint) {
+        wholesaleBaselines.set(timestamp, wholesalePoint[1])
+      }
+    }
+  })
+
+  // Second pass: calculate each company's scores vs baseline
+  companies.forEach(name => {
+    if (baselineMode === 'wholesale' && name === 'Wholesale Power') return // don't score baseline against itself
+
+    const scores = []
+    series.get(name).forEach(([timestamp, price]) => {
+      let baseline
+      if (baselineMode === 'wholesale') {
+        baseline = wholesaleBaselines.get(timestamp)
+      } else {
+        baseline = marketAverages.get(timestamp)
+      }
+
+      if (baseline) {
+        const score = ((price - baseline) / baseline) * 100
+        scores.push(score)
+      }
+    })
+    companyScores.set(name, scores)
+  })
+
+  // Sort companies by their average market-relative score (worst first, best last)
+  companies.sort((a, b) => {
+    const scoresA = companyScores.get(a) || []
+    const scoresB = companyScores.get(b) || []
+
+    if (scoresA.length === 0 && scoresB.length === 0) return 0
+    if (scoresA.length === 0) return 1  // no data companies go to end
+    if (scoresB.length === 0) return -1
+
+    const avgA = scoresA.reduce((sum, score) => sum + score, 0) / scoresA.length
+    const avgB = scoresB.reduce((sum, score) => sum + score, 0) / scoresB.length
+
+    return avgB - avgA  // descending order (worst to best)
+  })
+
+  const allX = companies.flatMap(n => series.get(n).map(p => p[0]))
+  const allY = companies.flatMap(n => series.get(n).map(p => p[1]))
+  if (!allX.length || !allY.length) throw new Error('No valid rows after parsing')
+
+  const minX = Math.min(...allX), maxX = Math.max(...allX)
+  const minY = 0, maxY = Math.max(...allY)
+
+  const pad = 36
+  const c = document.getElementById('plot')
+  const dpr = window.devicePixelRatio || 1
+  const rect = c.getBoundingClientRect()
+  c.width = window.innerWidth * dpr
+  c.height = window.innerHeight * dpr
+  c.style.width = window.innerWidth + 'px'
+  c.style.height = window.innerHeight + 'px'
+  const ctx = c.getContext('2d')
+  ctx.scale(dpr, dpr)
+  const w = window.innerWidth, h = window.innerHeight
+  // Calculate legend space first
+  ctx.font = '12px system-ui'
+  let maxLegendY = 10
+  let legendX = pad
+  companies.forEach((name, i) => {
+    const textWidth = ctx.measureText(name).width
+    legendX += 16 + textWidth + 20
+    if (legendX > w - 100) {
+      legendX = pad
+      maxLegendY += 16
+    }
+  })
+  const topPad = Math.max(pad, maxLegendY + 20)
+
+  const ix = x => maxX === minX ? pad + (w - 2 * pad) / 2 : pad + (x - minX) * (w - 2 * pad) / (maxX - minX)
+  const iy = y => maxY === minY ? h - pad - (h - topPad - pad) / 2 : h - pad - (y - minY) * (h - topPad - pad) / (maxY - minY)
+
+  // Calculate legend positions once
+  const legendRects = []
+  let legendY = 10
+  legendX = pad
+
+  companies.forEach((name, i) => {
+    // Calculate low/avg/high market-relative scores for this company
+    const scores = companyScores.get(name) || []
+    let displayText, textWidth
+
+    if (scores.length === 0) {
+      displayText = `${name} (no data)`
+    } else {
+      const minScore = Math.min(...scores)
+      const maxScore = Math.max(...scores)
+      const avgScore = scores.reduce((sum, score) => sum + score, 0) / scores.length
+
+      const formatScore = (score) => (score >= 0 ? '+' : '') + score.toFixed(0) + '%'
+      displayText = `${name} (${formatScore(minScore)}/${formatScore(avgScore)}/${formatScore(maxScore)})`
+    }
+
+    textWidth = ctx.measureText(displayText).width
+
+    // Store rect for hover detection and rendering
+    legendRects.push({
+      name,
+      x: legendX,
+      y: legendY,
+      width: 12,
+      height: 12,
+      textWidth,
+      displayText
+    })
+
+    legendX += 16 + textWidth + 20 // spacing between legend items
+
+    // wrap to next line if needed (basic)
+    if (legendX > w - 100) {
+      legendX = pad
+      legendY += 16
+    }
+  })
+
+  let hoveredCompany = null
+
+  function render() {
+    // Reset all canvas state
+    ctx.fillStyle = '#fff'
+    ctx.strokeStyle = '#000'
+    ctx.lineWidth = 1
+    ctx.font = '12px system-ui'
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'alphabetic'
+    ctx.globalAlpha = 1
+    ctx.lineCap = 'butt'
+    ctx.lineJoin = 'miter'
+
+    // Clear canvas
+    ctx.fillRect(0, 0, w, h)
+
+    // legend across top using pre-calculated positions
+    legendRects.forEach((rect, i) => {
+      const companyIndex = companies.indexOf(rect.name)
+      const lightness = companyIndex < 20 ? 65 : 40
+      const color = `lch(${lightness}% 70 ${(companyIndex * 18) % 360})`
+      const isHovered = hoveredCompany === rect.name
+      const isOtherHovered = hoveredCompany && hoveredCompany !== rect.name
+
+      // color swatch - highlight if hovered, dim if another is hovered
+      ctx.fillStyle = isOtherHovered ? '#ccc' : color
+      ctx.fillRect(rect.x, rect.y, 12, 12)
+
+      // company name with average
+      ctx.fillStyle = isOtherHovered ? '#999' : '#333'
+      ctx.fillText(rect.displayText, rect.x + 16, rect.y + 9)
+    })
+
+    // axes (simple)
+    ctx.strokeStyle = '#999'
+    ctx.lineWidth = 1
+    ctx.beginPath()
+    ctx.moveTo(pad, topPad)
+    ctx.lineTo(pad, h - pad)
+    ctx.lineTo(w - pad, h - pad)
+    ctx.stroke()
+
+    // x-axis year labels
+    ctx.fillStyle = '#666'
+    ctx.font = '11px system-ui'
+    ctx.textAlign = 'center'
+
+    // Find year boundaries within the data range
+    const startYear = new Date(minX).getFullYear()
+    const endYear = new Date(maxX).getFullYear()
+
+    for (let year = startYear; year <= endYear; year++) {
+      const yearStart = new Date(year, 0, 1).getTime() // Jan 1st
+      if (yearStart >= minX && yearStart <= maxX) {
+        const x = ix(yearStart)
+
+        // Year label
+        ctx.fillText(year.toString(), x, h - pad + 15)
+
+        // Tick mark
+        ctx.strokeStyle = '#999'
+        ctx.lineWidth = 1
+        ctx.beginPath()
+        ctx.moveTo(x, h - pad)
+        ctx.lineTo(x, h - pad + 5)
+        ctx.stroke()
+      }
+    }
+
+    // y-axis labels
+    ctx.fillStyle = '#666'
+    ctx.font = '11px system-ui'
+    ctx.textAlign = 'right'
+
+    // Create nice round tick intervals
+    const yRange = maxY - minY
+    const roughTicks = 5
+    const roughInterval = yRange / roughTicks
+    const magnitude = Math.pow(10, Math.floor(Math.log10(roughInterval)))
+    const normalized = roughInterval / magnitude
+    const niceInterval = normalized < 1.5 ? magnitude :
+                        normalized < 3 ? 2 * magnitude :
+                        normalized < 7 ? 5 * magnitude : 10 * magnitude
+
+    for (let tick = 0; tick <= maxY; tick += niceInterval) {
+      const y = iy(tick)
+
+      // Y label
+      ctx.fillText(tick.toFixed(tick < 1 ? 3 : 2), pad - 8, y + 3)
+
+      // Tick mark
+      ctx.strokeStyle = '#999'
+      ctx.lineWidth = 1
+      ctx.beginPath()
+      ctx.moveTo(pad - 5, y)
+      ctx.lineTo(pad, y)
+      ctx.stroke()
+    }
+
+    // Reference lines at key price points
+    ctx.strokeStyle = '#000'
+    ctx.globalAlpha = 0.1
+    ctx.lineWidth = 1
+
+    const refPrices = [0.10, 0.12, 0.14]
+    refPrices.forEach(price => {
+      if (price >= minY && price <= maxY) {
+        const y = iy(price)
+        ctx.beginPath()
+        ctx.moveTo(pad, y)
+        ctx.lineTo(w - pad, y)
+        ctx.stroke()
+      }
+    })
+
+    ctx.globalAlpha = 1  // reset for line rendering
+
+    // lines (non-hovered companies first)
+    companies.forEach((name, i) => {
+      if (hoveredCompany === name) return // skip hovered, render last
+
+      const pts = series.get(name)
+      if (pts.length < 2) return
+
+      const lightness = i < 20 ? 65 : 40
+      const color = `lch(${lightness}% 70 ${(i * 18) % 360})`
+      ctx.strokeStyle = hoveredCompany ? '#ddd' : color
+      ctx.globalAlpha = name === 'RoLR' ? 1 : 0.1
+      ctx.lineWidth = 2
+      ctx.beginPath()
+
+      for (let j = 0; j < pts.length; j++) {
+        const [x, y] = pts[j]
+        if (j === 0) {
+          ctx.moveTo(ix(x), iy(y))
+        } else {
+          const [prevX] = pts[j - 1]
+          const gap = x - prevX
+          const monthMs = 30 * 24 * 60 * 60 * 1000 // ~30 days in ms
+
+          // If gap is more than ~45 days, treat as discontinuous
+          if (gap > monthMs * 1.5) {
+            ctx.moveTo(ix(x), iy(y))
+          } else {
+            ctx.lineTo(ix(x), iy(y))
+          }
+        }
+      }
+      ctx.stroke()
+    })
+
+    // render hovered company last (on top)
+    if (hoveredCompany) {
+      const hoveredIndex = companies.indexOf(hoveredCompany)
+      if (hoveredIndex >= 0) {
+        const pts = series.get(hoveredCompany)
+        if (pts.length >= 2) {
+          const lightness = hoveredIndex < 20 ? 65 : 40
+          const color = `lch(${lightness}% 70 ${(hoveredIndex * 18) % 360})`
+          ctx.strokeStyle = color
+          ctx.globalAlpha = 1
+          ctx.lineWidth = 4
+          ctx.beginPath()
+
+          for (let j = 0; j < pts.length; j++) {
+            const [x, y] = pts[j]
+            if (j === 0) {
+              ctx.moveTo(ix(x), iy(y))
+            } else {
+              const [prevX] = pts[j - 1]
+              const gap = x - prevX
+              const monthMs = 30 * 24 * 60 * 60 * 1000 // ~30 days in ms
+
+              // If gap is more than ~45 days, treat as discontinuous
+              if (gap > monthMs * 1.5) {
+                ctx.moveTo(ix(x), iy(y))
+              } else {
+                ctx.lineTo(ix(x), iy(y))
+              }
+            }
+          }
+          ctx.stroke()
+        }
+      }
+    }
+  }
+
+  // Initial render
+  render()
+
+  // Mouse event handlers
+  c.addEventListener('mousemove', (e) => {
+    const rect = c.getBoundingClientRect()
+    const mouseX = e.clientX - rect.left
+    const mouseY = e.clientY - rect.top
+
+    let newHoveredCompany = null
+
+    for (const legendRect of legendRects) {
+      if (mouseX >= legendRect.x &&
+          mouseX <= (legendRect.x + legendRect.width) &&
+          mouseY >= legendRect.y &&
+          mouseY <= (legendRect.y + legendRect.height)) {
+        newHoveredCompany = legendRect.name
+        break
+      }
+    }
+
+    if (newHoveredCompany !== hoveredCompany) {
+      hoveredCompany = newHoveredCompany
+      render()
+    }
+  })
+
+  c.addEventListener('mouseleave', () => {
+    if (hoveredCompany) {
+      hoveredCompany = null
+      render()
+    }
+  })
+})()
+</script>
